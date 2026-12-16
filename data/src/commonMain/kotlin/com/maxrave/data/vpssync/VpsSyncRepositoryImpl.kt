@@ -207,7 +207,28 @@ internal class VpsSyncRepositoryImpl(
                 // 1. Sync linked accounts (LoginBundle encrypted at rest on VPS)
                 val restoredServicesCount = syncLoginBundle(url)
 
-                // 2. Push local playlists + per-playlist trims + sync changes
+                // 2. On first sync (sinceSeq == 0L), pull remote playlists & songs first so a
+                //    fresh device merges remote tracks before pushing its own state.
+                var initialPullResp: VpsLibrarySyncPullResponse? = null
+                val initialRestoredTrims =
+                    if (sinceSeq == 0L) {
+                        val pulled =
+                            withTokenRetry(url) { token ->
+                                client.pullLibrary(serverUrl = url, accessToken = token, since = 0L)
+                            }
+                        initialPullResp = pulled
+                        withContext(SyncApplyingKey) {
+                            pulled.songRefs.forEach { ref ->
+                                syncDao.insertSongIfMissing(ref.toEntity())
+                            }
+                            applyPulledChanges(pulled.changes)
+                            applyPulledPlaylists(pulled.playlists)
+                        }
+                    } else {
+                        emptyMap()
+                    }
+
+                // 3. Push local playlists + per-playlist trims + sync changes
                 val localPlaylists = syncDao.localPlaylists()
                 val playlistDtos =
                     localPlaylists.map { pl ->
@@ -290,19 +311,27 @@ internal class VpsSyncRepositoryImpl(
                     syncDao.markSent(pending.map { it.changeId }, pushResp.latestSeqId)
                 }
 
-                // 3. Pull remote changes + playlists + trims
+                // 4. Pull any newer remote changes + playlists + trims
                 val pullResp =
-                    withTokenRetry(url) { token ->
-                        client.pullLibrary(serverUrl = url, accessToken = token, since = sinceSeq)
+                    if (sinceSeq == 0L && initialPullResp != null) {
+                        initialPullResp
+                    } else {
+                        withTokenRetry(url) { token ->
+                            client.pullLibrary(serverUrl = url, accessToken = token, since = sinceSeq)
+                        }
                     }
 
                 val restoredTrims =
-                    withContext(SyncApplyingKey) {
-                        pullResp.songRefs.forEach { ref ->
-                            syncDao.insertSongIfMissing(ref.toEntity())
+                    if (sinceSeq == 0L && initialPullResp != null) {
+                        initialRestoredTrims
+                    } else {
+                        withContext(SyncApplyingKey) {
+                            pullResp.songRefs.forEach { ref ->
+                                syncDao.insertSongIfMissing(ref.toEntity())
+                            }
+                            applyPulledChanges(pullResp.changes)
+                            applyPulledPlaylists(pullResp.playlists)
                         }
-                        applyPulledChanges(pullResp.changes)
-                        applyPulledPlaylists(pullResp.playlists)
                     }
 
                 val latestSeq = maxOf(pushResp.latestSeqId, pullResp.latestSeqId)
