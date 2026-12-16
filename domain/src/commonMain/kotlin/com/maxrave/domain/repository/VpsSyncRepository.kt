@@ -73,4 +73,11 @@ interface VpsSyncRepository {
     suspend fun syncNow(
         trimsByPlaylistId: Map<Long, List<PlaylistTrimWire>>,
     ): Result<VpsSyncResult>
+
+    /**
+     * Resets the incremental cursor to 0 and performs a full re-pull + merge (self-heal).
+     */
+    suspend fun forceResyncAll(
+        trimsByPlaylistId: Map<Long, List<PlaylistTrimWire>>,
+    ): Result<VpsSyncResult>
 }

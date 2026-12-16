@@ -47,6 +47,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.concurrent.Volatile
 
 private const val TAG = "VpsSync"
 private const val AUTO_SYNC_DEBOUNCE_MS = 3_000L
@@ -71,6 +72,11 @@ internal class VpsSyncRepositoryImpl(
 
     private var trimProvider: () -> Map<Long, List<PlaylistTrimWire>> = { emptyMap() }
     private var trimConsumer: (Map<Long, List<PlaylistTrimWire>>) -> Unit = {}
+
+    @Volatile
+    private var hydrated = false
+
+    @Volatile
     private var snapshotSyncedThisSession = false
 
     init {
@@ -95,12 +101,12 @@ internal class VpsSyncRepositoryImpl(
             }
         }
 
-        // Auto-sync whenever local likes, follows, playlists, or plays change
+        // Auto-sync whenever local likes, follows, playlists, or plays change (only after initial hydration)
         scope.launch {
             syncRecorder.cloudChangeEvents
                 .debounce(AUTO_SYNC_DEBOUNCE_MS)
                 .collect {
-                    if (_state.value.isSignedIn) {
+                    if (_state.value.isSignedIn && hydrated) {
                         runAutoSync()
                     }
                 }
@@ -214,16 +220,21 @@ internal class VpsSyncRepositoryImpl(
         isRegister: Boolean,
     ): Result<Unit> =
         withContext(Dispatchers.IO) {
+            val traceId = newSyncId()
             runCatching {
                 val url = requireServerUrl()
+                VpsSyncTrace.log(traceId, "auth", "isRegister=$isRegister email=${email.trim()}")
                 val resp =
                     if (isRegister) {
                         client.register(url, email.trim(), password)
                     } else {
                         client.login(url, email.trim(), password)
                     }
+                hydrated = false
+                snapshotSyncedThisSession = false
                 saveAuth(resp)
             }.onFailure { err ->
+                VpsSyncTrace.warn(traceId, "abort", "auth failed: ${err.message}", err)
                 Logger.e(TAG, "Auth failed", err)
                 _state.update { it.copy(lastError = err.message ?: "Authentication failed") }
             }
@@ -232,6 +243,8 @@ internal class VpsSyncRepositoryImpl(
     override suspend fun signOut() {
         withContext(Dispatchers.IO) {
             syncRecorder.cloudSyncActive = false
+            hydrated = false
+            snapshotSyncedThisSession = false
             dataStore.setVpsAccessToken("")
             dataStore.setVpsRefreshToken("")
             dataStore.setVpsUserEmail("")
@@ -256,36 +269,66 @@ internal class VpsSyncRepositoryImpl(
             }
         }
 
+    override suspend fun forceResyncAll(
+        trimsByPlaylistId: Map<Long, List<PlaylistTrimWire>>,
+    ): Result<VpsSyncResult> =
+        withContext(Dispatchers.IO) {
+            dataStore.setVpsLastSyncSeqId(0L)
+            hydrated = false
+            snapshotSyncedThisSession = false
+            syncNow(trimsByPlaylistId)
+        }
+
     override suspend fun syncNow(
         trimsByPlaylistId: Map<Long, List<PlaylistTrimWire>>,
     ): Result<VpsSyncResult> =
         withContext(Dispatchers.IO) {
             syncMutex.withLock {
+                val traceId = newSyncId()
                 _state.update { it.copy(isSyncing = true, lastError = null) }
                 runCatching {
                     val url = requireServerUrl()
                     val deviceId = syncPrefs.deviceId()
-                    val sinceSeq = dataStore.vpsLastSyncSeqId.first()
+                    var sinceSeq = dataStore.vpsLastSyncSeqId.first()
+
+                    // Self-heal: if local library is empty while cursor > 0, force a full re-pull
+                    if (sinceSeq > 0L && isLocalLibraryEmpty()) {
+                        VpsSyncTrace.log(traceId, "pull.start", "selfHeal=true resetting sinceSeq=$sinceSeq -> 0")
+                        sinceSeq = 0L
+                    }
 
                     // 1. Sync linked accounts (LoginBundle encrypted at rest on VPS)
                     val restoredServicesCount = syncLoginBundle(url)
 
-                    // 2. On first sync (sinceSeq == 0L), pull remote state first so a fresh
-                    //    device receives playlists, songs, likes, follows, and history before pushing.
-                    var initialPullResp: VpsLibrarySyncPullResponse? = null
-                    val initialRestoredTrims =
-                        if (sinceSeq == 0L) {
-                            val pulled =
-                                withTokenRetry(url) { token ->
-                                    client.pullLibrary(serverUrl = url, accessToken = token, since = 0L)
-                                }
-                            initialPullResp = pulled
-                            applyPullResponse(pulled, deviceId)
-                        } else {
-                            emptyMap()
-                        }
+                    // 2. Strict PULL -> APPLY -> COMMIT CURSOR before any PUSH
+                    val restoredTrims = mutableMapOf<Long, List<PlaylistTrimWire>>()
+                    var totalPulledPlaylists = 0
+                    var cursorSeq = sinceSeq
+                    var hasMore = true
+                    while (hasMore) {
+                        val pulled =
+                            withTokenRetry(url) { token ->
+                                client.pullLibrary(
+                                    serverUrl = url,
+                                    accessToken = token,
+                                    since = cursorSeq,
+                                    syncId = traceId,
+                                )
+                            }
+                        val batchTrims = applyPullResponse(pulled, deviceId, traceId)
+                        batchTrims.forEach { (pid, list) -> restoredTrims[pid] = list }
+                        totalPulledPlaylists = maxOf(totalPulledPlaylists, pulled.playlists.size)
 
-                    // 3. Build local playlists + per-playlist trims + changes + entity refs + events
+                        if (pulled.latestSeqId > cursorSeq) {
+                            cursorSeq = pulled.latestSeqId
+                            dataStore.setVpsLastSyncSeqId(cursorSeq)
+                            VpsSyncTrace.log(traceId, "cursor.advance", "phase=pull cursorSeq=$cursorSeq")
+                        }
+                        hasMore = pulled.hasMore && pulled.changes.isNotEmpty()
+                    }
+                    hydrated = true
+
+                    // 3. PUSH local playlists + per-playlist trims + changes + entity refs + events
                     val localPlaylists = syncDao.localPlaylists()
                     val playlistDtos =
                         localPlaylists.map { pl ->
@@ -312,6 +355,7 @@ internal class VpsSyncRepositoryImpl(
                                 title = pl.title,
                                 thumbnail = pl.thumbnail,
                                 tracks = tracks,
+                                tracksIncluded = true,
                             )
                         }
 
@@ -323,6 +367,11 @@ internal class VpsSyncRepositoryImpl(
                             emptyList()
                         }
                     val changesToPush = (snapshotChanges + pendingFromDb).distinctBy { it.changeId }
+                    VpsSyncTrace.log(
+                        traceId,
+                        "push.build",
+                        "playlists=${playlistDtos.size} pending=${pendingFromDb.size} snapshot=${snapshotChanges.size} totalChanges=${changesToPush.size}",
+                    )
                     val changeDtos =
                         changesToPush.map { ch ->
                             VpsSyncChangeDto(
@@ -407,6 +456,7 @@ internal class VpsSyncRepositoryImpl(
                                         podcastRefs = podcastRefs,
                                         events = eventWires,
                                     ),
+                                syncId = traceId,
                             )
                         }
 
@@ -414,28 +464,12 @@ internal class VpsSyncRepositoryImpl(
                         syncDao.markSent(pendingFromDb.map { it.changeId }, pushResp.latestSeqId)
                     }
 
-                    // 4. Pull remote updates (unless already pulled on initial sync)
-                    val pullResp =
-                        if (sinceSeq == 0L && initialPullResp != null) {
-                            initialPullResp
-                        } else {
-                            withTokenRetry(url) { token ->
-                                client.pullLibrary(serverUrl = url, accessToken = token, since = sinceSeq)
-                            }
-                        }
-
-                    val restoredTrims =
-                        if (sinceSeq == 0L && initialPullResp != null) {
-                            initialRestoredTrims
-                        } else {
-                            applyPullResponse(pullResp, deviceId)
-                        }
-
-                    val latestSeq = maxOf(pushResp.latestSeqId, pullResp.latestSeqId)
+                    val latestSeq = maxOf(cursorSeq, pushResp.latestSeqId)
                     val syncedAt = nowMillis()
                     snapshotSyncedThisSession = true
                     dataStore.setVpsLastSyncSeqId(latestSeq)
                     dataStore.setVpsLastSyncAt(syncedAt)
+                    VpsSyncTrace.log(traceId, "cursor.advance", "phase=complete latestSeq=$latestSeq")
                     _state.update {
                         it.copy(
                             isSyncing = false,
@@ -446,10 +480,11 @@ internal class VpsSyncRepositoryImpl(
                     }
                     VpsSyncResult(
                         trimsByPlaylistId = restoredTrims,
-                        syncedPlaylistsCount = pullResp.playlists.size,
+                        syncedPlaylistsCount = totalPulledPlaylists,
                         restoredServicesCount = restoredServicesCount,
                     )
                 }.onFailure { err ->
+                    VpsSyncTrace.warn(traceId, "abort", "sync failed: ${err.message}", err)
                     Logger.e(TAG, "Sync failed", err)
                     _state.update {
                         it.copy(
@@ -461,16 +496,41 @@ internal class VpsSyncRepositoryImpl(
             }
         }
 
+    private suspend fun isLocalLibraryEmpty(): Boolean =
+        syncDao.localPlaylists().isEmpty() &&
+            syncDao.likedSongs().isEmpty() &&
+            syncDao.followedArtists().isEmpty() &&
+            syncDao.likedAlbums().isEmpty() &&
+            syncDao.likedPlaylists().isEmpty()
+
     private suspend fun applyPullResponse(
         pullResp: VpsLibrarySyncPullResponse,
         ownDeviceId: String,
+        traceId: String,
     ): Map<Long, List<PlaylistTrimWire>> =
         withContext(SyncApplyingKey) {
-            pullResp.songRefs.forEach { syncDao.insertSongIfMissing(it.toEntity()) }
-            pullResp.artistRefs.forEach { syncDao.insertArtistIfMissing(it.toEntity()) }
-            pullResp.albumRefs.forEach { syncDao.insertAlbumIfMissing(it.toEntity()) }
-            pullResp.playlistRefs.forEach { syncDao.insertPlaylistIfMissing(it.toEntity()) }
-            pullResp.podcastRefs.forEach { syncDao.insertPodcastIfMissing(it.toEntity()) }
+            var appliedRefs = 0
+            pullResp.songRefs.forEach {
+                syncDao.insertSongIfMissing(it.toEntity())
+                appliedRefs++
+            }
+            pullResp.artistRefs.forEach {
+                syncDao.insertArtistIfMissing(it.toEntity())
+                appliedRefs++
+            }
+            pullResp.albumRefs.forEach {
+                syncDao.insertAlbumIfMissing(it.toEntity())
+                appliedRefs++
+            }
+            pullResp.playlistRefs.forEach {
+                syncDao.insertPlaylistIfMissing(it.toEntity())
+                appliedRefs++
+            }
+            pullResp.podcastRefs.forEach {
+                syncDao.insertPodcastIfMissing(it.toEntity())
+                appliedRefs++
+            }
+            var appliedEvents = 0
             pullResp.events.forEach { ev ->
                 if (syncDao.eventCount(ev.syncId) == 0) {
                     syncDao.insertEventWithArtists(
@@ -485,10 +545,17 @@ internal class VpsSyncRepositoryImpl(
                         ),
                         ev.artists,
                     )
+                    appliedEvents++
                 }
             }
-            applyPulledChanges(pullResp.changes)
-            applyPulledPlaylists(pullResp.playlists)
+            val appliedChanges = applyPulledChanges(pullResp.changes)
+            val trims = applyPulledPlaylists(pullResp.playlists)
+            VpsSyncTrace.log(
+                traceId,
+                "pull.apply",
+                "appliedRefs=$appliedRefs appliedEvents=$appliedEvents appliedChanges=$appliedChanges playlists=${pullResp.playlists.size} trimPlaylists=${trims.size}",
+            )
+            trims
         }
 
     private suspend fun syncLoginBundle(url: String): Int {
@@ -517,18 +584,43 @@ internal class VpsSyncRepositoryImpl(
         return loginSyncStore.restore(filteredBundle).size
     }
 
-    private suspend fun applyPulledChanges(changes: List<VpsSyncChangeDto>) {
+    private suspend fun applyPulledChanges(changes: List<VpsSyncChangeDto>): Int {
+        var count = 0
         for (ch in changes) {
             val on = ch.op == SyncOp.UPSERT || ch.op == SyncOp.ADD || (ch.op == SyncOp.SET && ch.value == ON)
             val at = ch.atMs.takeIf { it > 0L }?.toWallLocalDateTime()
             when (ch.kind) {
-                SyncKind.SONG_LIKE -> syncDao.setSongLiked(ch.key, on, at)
-                SyncKind.ARTIST_FOLLOW -> syncDao.setArtistFollowed(ch.key, on, at)
-                SyncKind.ALBUM_LIKE -> syncDao.setAlbumLiked(ch.key, on, at)
-                SyncKind.PLAYLIST_LIKE -> syncDao.setPlaylistLiked(ch.key, on, at)
-                SyncKind.PODCAST_FAVORITE -> syncDao.setPodcastFavorite(ch.key, on, at)
+                SyncKind.SONG_LIKE -> {
+                    syncDao.setSongLiked(ch.key, on, at)
+                    count++
+                }
+                SyncKind.ARTIST_FOLLOW -> {
+                    syncDao.setArtistFollowed(ch.key, on, at)
+                    count++
+                }
+                SyncKind.ALBUM_LIKE -> {
+                    syncDao.setAlbumLiked(ch.key, on, at)
+                    count++
+                }
+                SyncKind.PLAYLIST_LIKE -> {
+                    syncDao.setPlaylistLiked(ch.key, on, at)
+                    count++
+                }
+                SyncKind.PODCAST_FAVORITE -> {
+                    syncDao.setPodcastFavorite(ch.key, on, at)
+                    count++
+                }
+                SyncKind.LOCAL_PLAYLIST -> {
+                    if (ch.op == SyncOp.DELETE) {
+                        syncDao.localPlaylistBySyncId(ch.key)?.let {
+                            localDataSource.deleteLocalPlaylist(it.id)
+                            count++
+                        }
+                    }
+                }
             }
         }
+        return count
     }
 
     private suspend fun applyPulledPlaylists(
@@ -536,8 +628,14 @@ internal class VpsSyncRepositoryImpl(
     ): Map<Long, List<PlaylistTrimWire>> {
         val restoredTrims = mutableMapOf<Long, List<PlaylistTrimWire>>()
         for (remote in playlists) {
-            if (remote.deletedAt != null) continue
             val existing = syncDao.localPlaylistBySyncId(remote.syncId)
+            if (remote.deletedAt != null) {
+                if (existing != null) {
+                    localDataSource.deleteLocalPlaylist(existing.id)
+                }
+                continue
+            }
+
             val localId =
                 if (existing != null) {
                     syncDao.setLocalPlaylistMeta(existing.id, remote.title, remote.thumbnail)
@@ -553,19 +651,30 @@ internal class VpsSyncRepositoryImpl(
                     )
                 }
 
-            val existingOrder = syncDao.playlistOrder(localId).toSet()
-            remote.tracks.sortedBy { it.position }.forEach { tr ->
-                if (tr.videoId !in existingOrder) {
-                    localDataSource.insertPairSongLocalPlaylist(
-                        PairSongLocalPlaylist(
-                            playlistId = localId,
-                            songId = tr.videoId,
-                            position = tr.position,
-                            inPlaylist = now(),
-                        ),
-                    )
-                } else {
-                    syncDao.setPosition(localId, tr.videoId, tr.position)
+            if (remote.tracksIncluded != false) {
+                val existingOrder = syncDao.playlistOrder(localId)
+                val existingSet = existingOrder.toSet()
+                val remoteSet = remote.tracks.map { it.videoId }.toSet()
+
+                // Remove tracks that were removed on the other device
+                existingOrder.filter { it !in remoteSet }.forEach { removedVideoId ->
+                    localDataSource.deletePairSongLocalPlaylist(localId, removedVideoId)
+                }
+
+                // Insert new tracks and update positions
+                remote.tracks.sortedBy { it.position }.forEach { tr ->
+                    if (tr.videoId !in existingSet) {
+                        localDataSource.insertPairSongLocalPlaylist(
+                            PairSongLocalPlaylist(
+                                playlistId = localId,
+                                songId = tr.videoId,
+                                position = tr.position,
+                                inPlaylist = now(),
+                            ),
+                        )
+                    } else {
+                        syncDao.setPosition(localId, tr.videoId, tr.position)
+                    }
                 }
             }
 
@@ -581,9 +690,7 @@ internal class VpsSyncRepositoryImpl(
                         mode = mode,
                     )
                 }
-            if (trims.isNotEmpty()) {
-                restoredTrims[localId] = trims
-            }
+            restoredTrims[localId] = trims
         }
         return restoredTrims
     }

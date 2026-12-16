@@ -117,6 +117,7 @@ internal data class VpsPlaylistSyncDto(
     @SerialName("in_library_at") val inLibraryAt: String? = null,
     @SerialName("deleted_at") val deletedAt: String? = null,
     val tracks: List<VpsPlaylistTrackSyncDto> = emptyList(),
+    @SerialName("tracks_included") val tracksIncluded: Boolean? = true,
 )
 
 @Serializable
@@ -154,6 +155,8 @@ internal data class VpsLibrarySyncPushResponse(
 @Serializable
 internal data class VpsLibrarySyncPullResponse(
     @SerialName("latest_seq_id") val latestSeqId: Long,
+    @SerialName("has_more") val hasMore: Boolean = false,
+    @SerialName("server_time_ms") val serverTimeMs: Long = 0L,
     val changes: List<VpsSyncChangeDto> = emptyList(),
     val playlists: List<VpsPlaylistSyncDto> = emptyList(),
     @SerialName("song_refs") val songRefs: List<SongRef> = emptyList(),
@@ -340,32 +343,61 @@ internal class VpsSyncClient {
         serverUrl: String,
         accessToken: String,
         payload: VpsLibrarySyncPushRequest,
+        syncId: String = "",
     ): VpsLibrarySyncPushResponse {
+        val encoded = vpsSyncJson.encodeToString(VpsLibrarySyncPushRequest.serializer(), payload)
+        VpsSyncTrace.log(
+            syncId,
+            "push.send",
+            "method=POST path=/api/v1/sync/library bodyBytes=${encoded.length} changes=${payload.changes.size} playlists=${payload.playlists.size} songs=${payload.songRefs.size} artists=${payload.artistRefs.size} albums=${payload.albumRefs.size} events=${payload.events.size}",
+        )
         val resp =
             client.post("${base(serverUrl)}/api/v1/sync/library") {
                 header(HttpHeaders.Authorization, "Bearer $accessToken")
                 contentType(ContentType.Application.Json)
-                setBody(payload)
+                setBody(encoded)
             }
         if (!resp.status.isSuccess()) {
-            throw VpsHttpException(resp.status.value, resp.bodyAsText())
+            val errBody = resp.bodyAsText()
+            VpsSyncTrace.warn(syncId, "push.ack", "status=${resp.status.value} error=$errBody")
+            throw VpsHttpException(resp.status.value, errBody)
         }
-        return resp.body()
+        val parsed: VpsLibrarySyncPushResponse = resp.body()
+        VpsSyncTrace.log(
+            syncId,
+            "push.ack",
+            "status=${resp.status.value} latestSeq=${parsed.latestSeqId} acceptedChanges=${parsed.acceptedChanges} upsertedPlaylists=${parsed.upsertedPlaylists}",
+        )
+        return parsed
     }
 
     suspend fun pullLibrary(
         serverUrl: String,
         accessToken: String,
         since: Long,
+        syncId: String = "",
     ): VpsLibrarySyncPullResponse {
+        VpsSyncTrace.log(
+            syncId,
+            "pull.start",
+            "method=GET path=/api/v1/sync/library since=$since",
+        )
         val resp =
             client.get("${base(serverUrl)}/api/v1/sync/library") {
                 header(HttpHeaders.Authorization, "Bearer $accessToken")
                 parameter("since", since)
             }
         if (!resp.status.isSuccess()) {
-            throw VpsHttpException(resp.status.value, resp.bodyAsText())
+            val errBody = resp.bodyAsText()
+            VpsSyncTrace.warn(syncId, "pull.response", "status=${resp.status.value} error=$errBody")
+            throw VpsHttpException(resp.status.value, errBody)
         }
-        return resp.body()
+        val parsed: VpsLibrarySyncPullResponse = resp.body()
+        VpsSyncTrace.log(
+            syncId,
+            "pull.response",
+            "status=${resp.status.value} latestSeq=${parsed.latestSeqId} hasMore=${parsed.hasMore} changes=${parsed.changes.size} playlists=${parsed.playlists.size} songs=${parsed.songRefs.size} artists=${parsed.artistRefs.size} albums=${parsed.albumRefs.size} events=${parsed.events.size}",
+        )
+        return parsed
     }
 }
