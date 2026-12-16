@@ -1,5 +1,6 @@
 package com.maxrave.data.vpssync
 
+import com.maxrave.data.librarysync.SongRef
 import com.maxrave.data.loginsync.LoginBundle
 import com.maxrave.ktorext.getEngine
 import io.ktor.client.HttpClient
@@ -130,6 +131,7 @@ internal data class VpsLibrarySyncPushRequest(
     @SerialName("device_id") val deviceId: String,
     val changes: List<VpsSyncChangeDto> = emptyList(),
     val playlists: List<VpsPlaylistSyncDto> = emptyList(),
+    @SerialName("song_refs") val songRefs: List<SongRef> = emptyList(),
 )
 
 @Serializable
@@ -144,6 +146,7 @@ internal data class VpsLibrarySyncPullResponse(
     @SerialName("latest_seq_id") val latestSeqId: Long,
     val changes: List<VpsSyncChangeDto> = emptyList(),
     val playlists: List<VpsPlaylistSyncDto> = emptyList(),
+    @SerialName("song_refs") val songRefs: List<SongRef> = emptyList(),
 )
 
 internal class VpsHttpException(

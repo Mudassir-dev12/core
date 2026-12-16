@@ -10,6 +10,8 @@ import com.maxrave.data.librarysync.SyncPrefs
 import com.maxrave.data.librarysync.SyncSnapshot
 import com.maxrave.data.librarysync.newSyncId
 import com.maxrave.data.librarysync.nowMillis
+import com.maxrave.data.librarysync.toEntity
+import com.maxrave.data.librarysync.toRef
 import com.maxrave.data.librarysync.toWallLocalDateTime
 import com.maxrave.data.loginsync.LoginSyncStore
 import com.maxrave.data.loginsync.services
@@ -255,6 +257,20 @@ internal class VpsSyncRepositoryImpl(
                         )
                     }
 
+                val songIdsToSend =
+                    buildSet {
+                        playlistDtos.forEach { pl -> pl.tracks.forEach { add(it.videoId) } }
+                        changeDtos.filter { it.kind == SyncKind.SONG_LIKE }.forEach { add(it.key) }
+                    }.toList()
+                val songRefs =
+                    if (songIdsToSend.isEmpty()) {
+                        emptyList()
+                    } else {
+                        songIdsToSend.chunked(200).flatMap { chunk ->
+                            syncDao.songs(chunk).map { it.toRef() }
+                        }
+                    }
+
                 val pushResp =
                     withTokenRetry(url) { token ->
                         client.pushLibrary(
@@ -265,6 +281,7 @@ internal class VpsSyncRepositoryImpl(
                                     deviceId = deviceId,
                                     changes = changeDtos,
                                     playlists = playlistDtos,
+                                    songRefs = songRefs,
                                 ),
                         )
                     }
@@ -281,6 +298,9 @@ internal class VpsSyncRepositoryImpl(
 
                 val restoredTrims =
                     withContext(SyncApplyingKey) {
+                        pullResp.songRefs.forEach { ref ->
+                            syncDao.insertSongIfMissing(ref.toEntity())
+                        }
                         applyPulledChanges(pullResp.changes)
                         applyPulledPlaylists(pullResp.playlists)
                     }
