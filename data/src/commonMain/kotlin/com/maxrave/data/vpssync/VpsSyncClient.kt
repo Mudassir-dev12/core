@@ -1,5 +1,10 @@
 package com.maxrave.data.vpssync
 
+import com.maxrave.data.librarysync.AlbumRef
+import com.maxrave.data.librarysync.ArtistRef
+import com.maxrave.data.librarysync.EventWire
+import com.maxrave.data.librarysync.PlaylistRef
+import com.maxrave.data.librarysync.PodcastRef
 import com.maxrave.data.librarysync.SongRef
 import com.maxrave.data.loginsync.LoginBundle
 import com.maxrave.ktorext.getEngine
@@ -132,6 +137,11 @@ internal data class VpsLibrarySyncPushRequest(
     val changes: List<VpsSyncChangeDto> = emptyList(),
     val playlists: List<VpsPlaylistSyncDto> = emptyList(),
     @SerialName("song_refs") val songRefs: List<SongRef> = emptyList(),
+    @SerialName("artist_refs") val artistRefs: List<ArtistRef> = emptyList(),
+    @SerialName("album_refs") val albumRefs: List<AlbumRef> = emptyList(),
+    @SerialName("playlist_refs") val playlistRefs: List<PlaylistRef> = emptyList(),
+    @SerialName("podcast_refs") val podcastRefs: List<PodcastRef> = emptyList(),
+    val events: List<EventWire> = emptyList(),
 )
 
 @Serializable
@@ -147,6 +157,11 @@ internal data class VpsLibrarySyncPullResponse(
     val changes: List<VpsSyncChangeDto> = emptyList(),
     val playlists: List<VpsPlaylistSyncDto> = emptyList(),
     @SerialName("song_refs") val songRefs: List<SongRef> = emptyList(),
+    @SerialName("artist_refs") val artistRefs: List<ArtistRef> = emptyList(),
+    @SerialName("album_refs") val albumRefs: List<AlbumRef> = emptyList(),
+    @SerialName("playlist_refs") val playlistRefs: List<PlaylistRef> = emptyList(),
+    @SerialName("podcast_refs") val podcastRefs: List<PodcastRef> = emptyList(),
+    val events: List<EventWire> = emptyList(),
 )
 
 internal class VpsHttpException(

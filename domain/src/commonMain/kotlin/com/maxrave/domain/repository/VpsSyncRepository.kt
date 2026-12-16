@@ -59,6 +59,14 @@ interface VpsSyncRepository {
     suspend fun checkHealth(): Result<Unit>
 
     /**
+     * Registers callbacks so background auto-sync can read and merge per-playlist song trims.
+     */
+    fun registerTrimSyncBridge(
+        provider: () -> Map<Long, List<PlaylistTrimWire>>,
+        consumer: (Map<Long, List<PlaylistTrimWire>>) -> Unit,
+    )
+
+    /**
      * Pushes local playlists, per-playlist trims, pending sync changes, and linked LoginBundle
      * to the Melodia VPS, then pulls remote updates and returns restored trims keyed by local playlist id.
      */

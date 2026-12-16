@@ -5,6 +5,10 @@ import com.maxrave.domain.data.entities.sync.SyncChangeEntity
 import com.maxrave.logger.Logger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlin.concurrent.Volatile
 
 private const val TAG = "LibrarySync"
 
@@ -21,8 +25,15 @@ internal class SyncChangeRecorder(
     private val dao: SyncDao,
     private val prefs: SyncPrefs,
 ) {
+    @Volatile
+    var cloudSyncActive: Boolean = false
+
+    private val _cloudChangeEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val cloudChangeEvents: SharedFlow<Unit> = _cloudChangeEvents.asSharedFlow()
+
     /** Whether a change made now would be recorded. Cheap; lets callers skip reads they only need for sync. */
-    suspend fun active(): Boolean = currentCoroutineContext()[SyncApplyingKey] == null && prefs.current().paired
+    suspend fun active(): Boolean =
+        currentCoroutineContext()[SyncApplyingKey] == null && (prefs.current().paired || cloudSyncActive)
 
     suspend fun flag(
         kind: String,
@@ -109,6 +120,9 @@ internal class SyncChangeRecorder(
     private suspend fun store(change: SyncChangeEntity) {
         try {
             if (prefs.current().phones.isNotEmpty()) dao.recordLogged(change) else dao.recordPending(change)
+            if (cloudSyncActive) {
+                _cloudChangeEvents.tryEmit(Unit)
+            }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Logger.e(TAG, "record ${change.entity} failed", e)

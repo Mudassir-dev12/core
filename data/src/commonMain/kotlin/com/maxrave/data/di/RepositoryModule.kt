@@ -166,6 +166,6 @@ val repositoryModule =
         }
 
         single<com.maxrave.domain.repository.VpsSyncRepository> {
-            VpsSyncRepositoryImpl(get(), get(), get(), get(), get())
+            VpsSyncRepositoryImpl(get(), get(), get(), get(), get(), get())
         }
     }

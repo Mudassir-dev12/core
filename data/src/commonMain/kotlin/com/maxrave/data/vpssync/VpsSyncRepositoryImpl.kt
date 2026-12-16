@@ -2,21 +2,26 @@ package com.maxrave.data.vpssync
 
 import com.maxrave.data.db.SyncDao
 import com.maxrave.data.db.datasource.LocalDataSource
+import com.maxrave.data.librarysync.EventWire
 import com.maxrave.data.librarysync.ON
 import com.maxrave.data.librarysync.SyncApplyingKey
+import com.maxrave.data.librarysync.SyncChangeRecorder
 import com.maxrave.data.librarysync.SyncKind
 import com.maxrave.data.librarysync.SyncOp
 import com.maxrave.data.librarysync.SyncPrefs
 import com.maxrave.data.librarysync.SyncSnapshot
 import com.maxrave.data.librarysync.newSyncId
 import com.maxrave.data.librarysync.nowMillis
+import com.maxrave.data.librarysync.storedMillisToDateTime
 import com.maxrave.data.librarysync.toEntity
 import com.maxrave.data.librarysync.toRef
+import com.maxrave.data.librarysync.toStoredMillis
 import com.maxrave.data.librarysync.toWallLocalDateTime
 import com.maxrave.data.loginsync.LoginSyncStore
 import com.maxrave.data.loginsync.services
 import com.maxrave.domain.data.entities.LocalPlaylistEntity
 import com.maxrave.domain.data.entities.PairSongLocalPlaylist
+import com.maxrave.domain.data.entities.analytics.PlaybackEventEntity
 import com.maxrave.domain.data.model.loginsync.LoginSyncService
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.manager.DataStoreManager
@@ -28,31 +33,44 @@ import com.maxrave.domain.repository.VpsSyncState
 import com.maxrave.logger.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 private const val TAG = "VpsSync"
+private const val AUTO_SYNC_DEBOUNCE_MS = 3_000L
+private const val AUTO_SYNC_POLL_MS = 45_000L
 
+@OptIn(FlowPreview::class)
 internal class VpsSyncRepositoryImpl(
     private val dataStore: DataStoreManager,
     private val localDataSource: LocalDataSource,
     private val commonRepository: CommonRepository,
     private val syncDao: SyncDao,
     private val syncPrefs: SyncPrefs,
+    private val syncRecorder: SyncChangeRecorder,
 ) : VpsSyncRepository {
     private val client = VpsSyncClient()
     private val loginSyncStore = LoginSyncStore(dataStore, localDataSource, commonRepository)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val syncMutex = Mutex()
 
     private val _state = MutableStateFlow(VpsSyncState())
     override val state: StateFlow<VpsSyncState> = _state.asStateFlow()
+
+    private var trimProvider: () -> Map<Long, List<PlaylistTrimWire>> = { emptyMap() }
+    private var trimConsumer: (Map<Long, List<PlaylistTrimWire>>) -> Unit = {}
 
     init {
         scope.launch {
@@ -61,14 +79,56 @@ internal class VpsSyncRepositoryImpl(
             val token = dataStore.vpsAccessToken.first()
             val lastAt = dataStore.vpsLastSyncAt.first()
             val lastSeq = dataStore.vpsLastSyncSeqId.first()
+            val signedIn = token.isNotBlank() && email.isNotBlank()
+            syncRecorder.cloudSyncActive = signedIn
             _state.value =
                 VpsSyncState(
                     serverUrl = url,
                     userEmail = email,
-                    isSignedIn = token.isNotBlank() && email.isNotBlank(),
+                    isSignedIn = signedIn,
                     lastSyncAt = lastAt,
                     lastSyncSeqId = lastSeq,
                 )
+            if (signedIn) {
+                runAutoSync()
+            }
+        }
+
+        // Auto-sync whenever local likes, follows, playlists, or plays change
+        scope.launch {
+            syncRecorder.cloudChangeEvents
+                .debounce(AUTO_SYNC_DEBOUNCE_MS)
+                .collect {
+                    if (_state.value.isSignedIn) {
+                        runAutoSync()
+                    }
+                }
+        }
+
+        // Periodic background pull so changes from other devices arrive automatically
+        scope.launch {
+            while (true) {
+                delay(AUTO_SYNC_POLL_MS)
+                if (_state.value.isSignedIn && !_state.value.isSyncing) {
+                    runAutoSync()
+                }
+            }
+        }
+    }
+
+    override fun registerTrimSyncBridge(
+        provider: () -> Map<Long, List<PlaylistTrimWire>>,
+        consumer: (Map<Long, List<PlaylistTrimWire>>) -> Unit,
+    ) {
+        trimProvider = provider
+        trimConsumer = consumer
+    }
+
+    private suspend fun runAutoSync() {
+        syncNow(trimProvider()).onSuccess { res ->
+            if (res.trimsByPlaylistId.isNotEmpty()) {
+                trimConsumer(res.trimsByPlaylistId)
+            }
         }
     }
 
@@ -170,6 +230,7 @@ internal class VpsSyncRepositoryImpl(
 
     override suspend fun signOut() {
         withContext(Dispatchers.IO) {
+            syncRecorder.cloudSyncActive = false
             dataStore.setVpsAccessToken("")
             dataStore.setVpsRefreshToken("")
             dataStore.setVpsUserEmail("")
@@ -198,168 +259,234 @@ internal class VpsSyncRepositoryImpl(
         trimsByPlaylistId: Map<Long, List<PlaylistTrimWire>>,
     ): Result<VpsSyncResult> =
         withContext(Dispatchers.IO) {
-            _state.update { it.copy(isSyncing = true, lastError = null) }
-            runCatching {
-                val url = requireServerUrl()
-                val deviceId = syncPrefs.deviceId()
-                val sinceSeq = dataStore.vpsLastSyncSeqId.first()
+            syncMutex.withLock {
+                _state.update { it.copy(isSyncing = true, lastError = null) }
+                runCatching {
+                    val url = requireServerUrl()
+                    val deviceId = syncPrefs.deviceId()
+                    val sinceSeq = dataStore.vpsLastSyncSeqId.first()
 
-                // 1. Sync linked accounts (LoginBundle encrypted at rest on VPS)
-                val restoredServicesCount = syncLoginBundle(url)
+                    // 1. Sync linked accounts (LoginBundle encrypted at rest on VPS)
+                    val restoredServicesCount = syncLoginBundle(url)
 
-                // 2. On first sync (sinceSeq == 0L), pull remote playlists & songs first so a
-                //    fresh device merges remote tracks before pushing its own state.
-                var initialPullResp: VpsLibrarySyncPullResponse? = null
-                val initialRestoredTrims =
-                    if (sinceSeq == 0L) {
-                        val pulled =
-                            withTokenRetry(url) { token ->
-                                client.pullLibrary(serverUrl = url, accessToken = token, since = 0L)
-                            }
-                        initialPullResp = pulled
-                        withContext(SyncApplyingKey) {
-                            pulled.songRefs.forEach { ref ->
-                                syncDao.insertSongIfMissing(ref.toEntity())
-                            }
-                            applyPulledChanges(pulled.changes)
-                            applyPulledPlaylists(pulled.playlists)
+                    // 2. On first sync (sinceSeq == 0L), pull remote state first so a fresh
+                    //    device receives playlists, songs, likes, follows, and history before pushing.
+                    var initialPullResp: VpsLibrarySyncPullResponse? = null
+                    val initialRestoredTrims =
+                        if (sinceSeq == 0L) {
+                            val pulled =
+                                withTokenRetry(url) { token ->
+                                    client.pullLibrary(serverUrl = url, accessToken = token, since = 0L)
+                                }
+                            initialPullResp = pulled
+                            applyPullResponse(pulled, deviceId)
+                        } else {
+                            emptyMap()
                         }
-                    } else {
-                        emptyMap()
-                    }
 
-                // 3. Push local playlists + per-playlist trims + sync changes
-                val localPlaylists = syncDao.localPlaylists()
-                val playlistDtos =
-                    localPlaylists.map { pl ->
-                        val syncId =
-                            pl.syncId ?: newSyncId().also {
-                                syncDao.setLocalPlaylistSyncId(pl.id, it)
-                            }
-                        val order = syncDao.playlistOrder(pl.id)
-                        val trimsByVideo =
-                            trimsByPlaylistId[pl.id].orEmpty().associateBy { it.videoId }
-                        val tracks =
-                            order.mapIndexed { index, videoId ->
-                                val trim = trimsByVideo[videoId]
-                                VpsPlaylistTrackSyncDto(
-                                    videoId = videoId,
-                                    position = index,
-                                    trimStartMs = trim?.startMs,
-                                    trimEndMs = trim?.endMs,
-                                    trimMode = trim?.mode,
+                    // 3. Build local playlists + per-playlist trims + changes + entity refs + events
+                    val localPlaylists = syncDao.localPlaylists()
+                    val playlistDtos =
+                        localPlaylists.map { pl ->
+                            val syncId =
+                                pl.syncId ?: newSyncId().also {
+                                    syncDao.setLocalPlaylistSyncId(pl.id, it)
+                                }
+                            val order = syncDao.playlistOrder(pl.id)
+                            val trimsByVideo =
+                                trimsByPlaylistId[pl.id].orEmpty().associateBy { it.videoId }
+                            val tracks =
+                                order.mapIndexed { index, videoId ->
+                                    val trim = trimsByVideo[videoId]
+                                    VpsPlaylistTrackSyncDto(
+                                        videoId = videoId,
+                                        position = index,
+                                        trimStartMs = trim?.startMs,
+                                        trimEndMs = trim?.endMs,
+                                        trimMode = trim?.mode,
+                                    )
+                                }
+                            VpsPlaylistSyncDto(
+                                syncId = syncId,
+                                title = pl.title,
+                                thumbnail = pl.thumbnail,
+                                tracks = tracks,
+                            )
+                        }
+
+                    val pendingFromDb = syncDao.pending(500)
+                    val snapshotChanges =
+                        if (sinceSeq == 0L) {
+                            SyncSnapshot(syncDao).build(deviceId, includeHistory = true)
+                        } else {
+                            emptyList()
+                        }
+                    val changesToPush = (snapshotChanges + pendingFromDb).distinctBy { it.changeId }
+                    val changeDtos =
+                        changesToPush.map { ch ->
+                            VpsSyncChangeDto(
+                                syncId = ch.changeId,
+                                kind = ch.entity,
+                                key = ch.entityKey,
+                                op = ch.op,
+                                value = ch.value,
+                                atMs = ch.changedAt,
+                                deviceId = ch.deviceId,
+                            )
+                        }
+
+                    val songIds =
+                        buildSet {
+                            playlistDtos.forEach { pl -> pl.tracks.forEach { add(it.videoId) } }
+                            changesToPush.filter { it.entity == SyncKind.SONG_LIKE }.forEach { add(it.entityKey) }
+                        }
+                    val artistIds =
+                        changesToPush.filter { it.entity == SyncKind.ARTIST_FOLLOW }.map { it.entityKey }.toSet()
+                    val albumIds =
+                        changesToPush.filter { it.entity == SyncKind.ALBUM_LIKE }.map { it.entityKey }.toSet()
+                    val playlistIds =
+                        changesToPush.filter { it.entity == SyncKind.PLAYLIST_LIKE }.map { it.entityKey }.toSet()
+                    val podcastIds =
+                        changesToPush.filter { it.entity == SyncKind.PODCAST_FAVORITE }.map { it.entityKey }.toSet()
+                    val historySyncIds =
+                        changesToPush.filter { it.entity == SyncKind.HISTORY }.map { it.entityKey }.distinct()
+
+                    val eventWires =
+                        historySyncIds.chunked(200).flatMap { chunk ->
+                            syncDao.eventsBySyncId(chunk).mapNotNull { row ->
+                                val sid = row.syncId ?: return@mapNotNull null
+                                EventWire(
+                                    syncId = sid,
+                                    timestamp = row.timestamp.toStoredMillis(),
+                                    videoId = row.videoId,
+                                    albumBrowseId = row.albumBrowseId,
+                                    durationSecond = row.durationSecond,
+                                    listenedSecond = row.listenedSecond,
+                                    artists = syncDao.eventArtists(row.eventId),
+                                    device = row.deviceId ?: deviceId,
                                 )
                             }
-                        VpsPlaylistSyncDto(
-                            syncId = syncId,
-                            title = pl.title,
-                            thumbnail = pl.thumbnail,
-                            tracks = tracks,
-                        )
-                    }
-
-                val pending =
-                    if (sinceSeq == 0L) {
-                        SyncSnapshot(syncDao).build(deviceId, includeHistory = false)
-                    } else {
-                        syncDao.pending(500)
-                    }
-
-                val changeDtos =
-                    pending.map { ch ->
-                        VpsSyncChangeDto(
-                            syncId = ch.changeId,
-                            kind = ch.entity,
-                            key = ch.entityKey,
-                            op = ch.op,
-                            value = ch.value,
-                            atMs = ch.changedAt,
-                            deviceId = ch.deviceId,
-                        )
-                    }
-
-                val songIdsToSend =
-                    buildSet {
-                        playlistDtos.forEach { pl -> pl.tracks.forEach { add(it.videoId) } }
-                        changeDtos.filter { it.kind == SyncKind.SONG_LIKE }.forEach { add(it.key) }
-                    }.toList()
-                val songRefs =
-                    if (songIdsToSend.isEmpty()) {
-                        emptyList()
-                    } else {
-                        songIdsToSend.chunked(200).flatMap { chunk ->
+                        }
+                    val allSongIds = (songIds + eventWires.map { it.videoId }).toList()
+                    val songRefs =
+                        allSongIds.chunked(200).flatMap { chunk ->
                             syncDao.songs(chunk).map { it.toRef() }
                         }
+                    val artistRefs =
+                        artistIds.toList().chunked(200).flatMap { chunk ->
+                            syncDao.artists(chunk).map { it.toRef() }
+                        }
+                    val albumRefs =
+                        albumIds.toList().chunked(200).flatMap { chunk ->
+                            syncDao.albums(chunk).map { it.toRef() }
+                        }
+                    val playlistRefs =
+                        playlistIds.toList().chunked(200).flatMap { chunk ->
+                            syncDao.playlists(chunk).map { it.toRef() }
+                        }
+                    val podcastRefs =
+                        podcastIds.toList().chunked(200).flatMap { chunk ->
+                            syncDao.podcasts(chunk).map { it.toRef() }
+                        }
+
+                    val pushResp =
+                        withTokenRetry(url) { token ->
+                            client.pushLibrary(
+                                serverUrl = url,
+                                accessToken = token,
+                                payload =
+                                    VpsLibrarySyncPushRequest(
+                                        deviceId = deviceId,
+                                        changes = changeDtos,
+                                        playlists = playlistDtos,
+                                        songRefs = songRefs,
+                                        artistRefs = artistRefs,
+                                        albumRefs = albumRefs,
+                                        playlistRefs = playlistRefs,
+                                        podcastRefs = podcastRefs,
+                                        events = eventWires,
+                                    ),
+                            )
+                        }
+
+                    if (pendingFromDb.isNotEmpty()) {
+                        syncDao.markSent(pendingFromDb.map { it.changeId }, pushResp.latestSeqId)
                     }
 
-                val pushResp =
-                    withTokenRetry(url) { token ->
-                        client.pushLibrary(
-                            serverUrl = url,
-                            accessToken = token,
-                            payload =
-                                VpsLibrarySyncPushRequest(
-                                    deviceId = deviceId,
-                                    changes = changeDtos,
-                                    playlists = playlistDtos,
-                                    songRefs = songRefs,
-                                ),
+                    // 4. Pull remote updates (unless already pulled on initial sync)
+                    val pullResp =
+                        if (sinceSeq == 0L && initialPullResp != null) {
+                            initialPullResp
+                        } else {
+                            withTokenRetry(url) { token ->
+                                client.pullLibrary(serverUrl = url, accessToken = token, since = sinceSeq)
+                            }
+                        }
+
+                    val restoredTrims =
+                        if (sinceSeq == 0L && initialPullResp != null) {
+                            initialRestoredTrims
+                        } else {
+                            applyPullResponse(pullResp, deviceId)
+                        }
+
+                    val latestSeq = maxOf(pushResp.latestSeqId, pullResp.latestSeqId)
+                    val syncedAt = nowMillis()
+                    dataStore.setVpsLastSyncSeqId(latestSeq)
+                    dataStore.setVpsLastSyncAt(syncedAt)
+                    _state.update {
+                        it.copy(
+                            isSyncing = false,
+                            lastSyncAt = syncedAt,
+                            lastSyncSeqId = latestSeq,
+                            lastError = null,
                         )
                     }
-
-                if (sinceSeq > 0L && pending.isNotEmpty()) {
-                    syncDao.markSent(pending.map { it.changeId }, pushResp.latestSeqId)
-                }
-
-                // 4. Pull any newer remote changes + playlists + trims
-                val pullResp =
-                    if (sinceSeq == 0L && initialPullResp != null) {
-                        initialPullResp
-                    } else {
-                        withTokenRetry(url) { token ->
-                            client.pullLibrary(serverUrl = url, accessToken = token, since = sinceSeq)
-                        }
-                    }
-
-                val restoredTrims =
-                    if (sinceSeq == 0L && initialPullResp != null) {
-                        initialRestoredTrims
-                    } else {
-                        withContext(SyncApplyingKey) {
-                            pullResp.songRefs.forEach { ref ->
-                                syncDao.insertSongIfMissing(ref.toEntity())
-                            }
-                            applyPulledChanges(pullResp.changes)
-                            applyPulledPlaylists(pullResp.playlists)
-                        }
-                    }
-
-                val latestSeq = maxOf(pushResp.latestSeqId, pullResp.latestSeqId)
-                val syncedAt = nowMillis()
-                dataStore.setVpsLastSyncSeqId(latestSeq)
-                dataStore.setVpsLastSyncAt(syncedAt)
-                _state.update {
-                    it.copy(
-                        isSyncing = false,
-                        lastSyncAt = syncedAt,
-                        lastSyncSeqId = latestSeq,
-                        lastError = null,
+                    VpsSyncResult(
+                        trimsByPlaylistId = restoredTrims,
+                        syncedPlaylistsCount = pullResp.playlists.size,
+                        restoredServicesCount = restoredServicesCount,
                     )
+                }.onFailure { err ->
+                    Logger.e(TAG, "Sync failed", err)
+                    _state.update {
+                        it.copy(
+                            isSyncing = false,
+                            lastError = err.message ?: "Sync failed",
+                        )
+                    }
                 }
-                VpsSyncResult(
-                    trimsByPlaylistId = restoredTrims,
-                    syncedPlaylistsCount = pullResp.playlists.size,
-                    restoredServicesCount = restoredServicesCount,
-                )
-            }.onFailure { err ->
-                Logger.e(TAG, "Sync failed", err)
-                _state.update {
-                    it.copy(
-                        isSyncing = false,
-                        lastError = err.message ?: "Sync failed",
+            }
+        }
+
+    private suspend fun applyPullResponse(
+        pullResp: VpsLibrarySyncPullResponse,
+        ownDeviceId: String,
+    ): Map<Long, List<PlaylistTrimWire>> =
+        withContext(SyncApplyingKey) {
+            pullResp.songRefs.forEach { syncDao.insertSongIfMissing(it.toEntity()) }
+            pullResp.artistRefs.forEach { syncDao.insertArtistIfMissing(it.toEntity()) }
+            pullResp.albumRefs.forEach { syncDao.insertAlbumIfMissing(it.toEntity()) }
+            pullResp.playlistRefs.forEach { syncDao.insertPlaylistIfMissing(it.toEntity()) }
+            pullResp.podcastRefs.forEach { syncDao.insertPodcastIfMissing(it.toEntity()) }
+            pullResp.events.forEach { ev ->
+                if (syncDao.eventCount(ev.syncId) == 0) {
+                    syncDao.insertEventWithArtists(
+                        PlaybackEventEntity(
+                            timestamp = ev.timestamp.storedMillisToDateTime(),
+                            videoId = ev.videoId,
+                            albumBrowseId = ev.albumBrowseId,
+                            durationSecond = ev.durationSecond,
+                            listenedSecond = ev.listenedSecond,
+                            syncId = ev.syncId,
+                            deviceId = ev.device.takeUnless { it == ownDeviceId },
+                        ),
+                        ev.artists,
                     )
                 }
             }
+            applyPulledChanges(pullResp.changes)
+            applyPulledPlaylists(pullResp.playlists)
         }
 
     private suspend fun syncLoginBundle(url: String): Int {
@@ -478,6 +605,7 @@ internal class VpsSyncRepositoryImpl(
     }
 
     private suspend fun saveAuth(resp: VpsAuthResponse) {
+        syncRecorder.cloudSyncActive = true
         dataStore.setVpsAccessToken(resp.accessToken)
         dataStore.setVpsRefreshToken(resp.refreshToken)
         dataStore.setVpsUserEmail(resp.user.email)
