@@ -71,6 +71,7 @@ internal class VpsSyncRepositoryImpl(
 
     private var trimProvider: () -> Map<Long, List<PlaylistTrimWire>> = { emptyMap() }
     private var trimConsumer: (Map<Long, List<PlaylistTrimWire>>) -> Unit = {}
+    private var snapshotSyncedThisSession = false
 
     init {
         scope.launch {
@@ -316,7 +317,7 @@ internal class VpsSyncRepositoryImpl(
 
                     val pendingFromDb = syncDao.pending(500)
                     val snapshotChanges =
-                        if (sinceSeq == 0L) {
+                        if (!snapshotSyncedThisSession || sinceSeq == 0L) {
                             SyncSnapshot(syncDao).build(deviceId, includeHistory = true)
                         } else {
                             emptyList()
@@ -432,6 +433,7 @@ internal class VpsSyncRepositoryImpl(
 
                     val latestSeq = maxOf(pushResp.latestSeqId, pullResp.latestSeqId)
                     val syncedAt = nowMillis()
+                    snapshotSyncedThisSession = true
                     dataStore.setVpsLastSyncSeqId(latestSeq)
                     dataStore.setVpsLastSyncAt(syncedAt)
                     _state.update {
