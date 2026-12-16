@@ -40,6 +40,36 @@ internal data class VpsRefreshRequest(
 )
 
 @Serializable
+internal data class VpsChangePasswordRequest(
+    @SerialName("current_password") val currentPassword: String,
+    @SerialName("new_password") val newPassword: String,
+)
+
+@Serializable
+internal data class VpsChangeEmailRequest(
+    @SerialName("current_password") val currentPassword: String,
+    @SerialName("new_email") val newEmail: String,
+)
+
+@Serializable
+internal data class VpsForgotPasswordRequest(
+    val email: String,
+)
+
+@Serializable
+internal data class VpsResetPasswordRequest(
+    val email: String,
+    val code: String,
+    @SerialName("new_password") val newPassword: String,
+)
+
+@Serializable
+internal data class VpsMessageResponse(
+    val message: String,
+    @SerialName("email_sent") val emailSent: Boolean? = null,
+)
+
+@Serializable
 internal data class VpsUserDto(
     val id: String,
     val email: String,
@@ -182,6 +212,74 @@ internal class VpsSyncClient {
             client.post("${base(serverUrl)}/api/v1/auth/refresh") {
                 contentType(ContentType.Application.Json)
                 setBody(VpsRefreshRequest(refreshToken = refreshToken))
+            }
+        if (!resp.status.isSuccess()) {
+            throw VpsHttpException(resp.status.value, resp.bodyAsText())
+        }
+        return resp.body()
+    }
+
+    suspend fun changePassword(
+        serverUrl: String,
+        accessToken: String,
+        currentPassword: String,
+        newPassword: String,
+    ): VpsMessageResponse {
+        val resp =
+            client.post("${base(serverUrl)}/api/v1/auth/change-password") {
+                header(HttpHeaders.Authorization, "Bearer $accessToken")
+                contentType(ContentType.Application.Json)
+                setBody(VpsChangePasswordRequest(currentPassword, newPassword))
+            }
+        if (!resp.status.isSuccess()) {
+            throw VpsHttpException(resp.status.value, resp.bodyAsText())
+        }
+        return resp.body()
+    }
+
+    suspend fun changeEmail(
+        serverUrl: String,
+        accessToken: String,
+        currentPassword: String,
+        newEmail: String,
+    ): VpsAuthResponse {
+        val resp =
+            client.post("${base(serverUrl)}/api/v1/auth/change-email") {
+                header(HttpHeaders.Authorization, "Bearer $accessToken")
+                contentType(ContentType.Application.Json)
+                setBody(VpsChangeEmailRequest(currentPassword, newEmail))
+            }
+        if (!resp.status.isSuccess()) {
+            throw VpsHttpException(resp.status.value, resp.bodyAsText())
+        }
+        return resp.body()
+    }
+
+    suspend fun forgotPassword(
+        serverUrl: String,
+        email: String,
+    ): VpsMessageResponse {
+        val resp =
+            client.post("${base(serverUrl)}/api/v1/auth/forgot-password") {
+                contentType(ContentType.Application.Json)
+                setBody(VpsForgotPasswordRequest(email))
+            }
+        if (!resp.status.isSuccess()) {
+            throw VpsHttpException(resp.status.value, resp.bodyAsText())
+        }
+        return resp.body()
+    }
+
+    suspend fun resetPassword(
+        serverUrl: String,
+        email: String,
+        code: String,
+        newPassword: String,
+    ): VpsMessageResponse {
+        val resp =
+            client.post("${base(serverUrl)}/api/v1/auth/reset-password") {
+                contentType(ContentType.Application.Json)
+                setBody(VpsResetPasswordRequest(email, code, newPassword))
             }
         if (!resp.status.isSuccess()) {
             throw VpsHttpException(resp.status.value, resp.bodyAsText())

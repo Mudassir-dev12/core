@@ -36,6 +36,24 @@ interface VpsSyncRepository {
 
     suspend fun login(email: String, password: String): Result<Unit>
 
+    suspend fun changePassword(
+        currentPassword: String,
+        newPassword: String,
+    ): Result<String>
+
+    suspend fun changeEmail(
+        currentPassword: String,
+        newEmail: String,
+    ): Result<Unit>
+
+    suspend fun forgotPassword(email: String): Result<String>
+
+    suspend fun resetPassword(
+        email: String,
+        code: String,
+        newPassword: String,
+    ): Result<String>
+
     suspend fun signOut()
 
     suspend fun checkHealth(): Result<Unit>

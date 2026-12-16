@@ -86,6 +86,65 @@ internal class VpsSyncRepositoryImpl(
         password: String,
     ): Result<Unit> = authenticate(email = email, password = password, isRegister = false)
 
+    override suspend fun changePassword(
+        currentPassword: String,
+        newPassword: String,
+    ): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = requireServerUrl()
+                val resp =
+                    withTokenRetry(url) { token ->
+                        client.changePassword(url, token, currentPassword, newPassword)
+                    }
+                _state.update { it.copy(lastError = null) }
+                resp.message
+            }.onFailure { err ->
+                _state.update { it.copy(lastError = err.message ?: "Failed to change password") }
+            }
+        }
+
+    override suspend fun changeEmail(
+        currentPassword: String,
+        newEmail: String,
+    ): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = requireServerUrl()
+                val resp =
+                    withTokenRetry(url) { token ->
+                        client.changeEmail(url, token, currentPassword, newEmail.trim())
+                    }
+                saveAuth(resp)
+            }.onFailure { err ->
+                _state.update { it.copy(lastError = err.message ?: "Failed to change email") }
+            }
+        }
+
+    override suspend fun forgotPassword(email: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = requireServerUrl()
+                client.forgotPassword(url, email.trim()).message
+            }.onFailure { err ->
+                _state.update { it.copy(lastError = err.message ?: "Failed to request reset") }
+            }
+        }
+
+    override suspend fun resetPassword(
+        email: String,
+        code: String,
+        newPassword: String,
+    ): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = requireServerUrl()
+                client.resetPassword(url, email.trim(), code.trim(), newPassword).message
+            }.onFailure { err ->
+                _state.update { it.copy(lastError = err.message ?: "Failed to reset password") }
+            }
+        }
+
     private suspend fun authenticate(
         email: String,
         password: String,
