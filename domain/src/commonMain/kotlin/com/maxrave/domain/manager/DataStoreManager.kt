@@ -762,6 +762,36 @@ interface DataStoreManager {
 
     suspend fun setAutoBackupLastTime(time: Long)
 
+    // Playlist song trims (JSON map of "playlistId::videoId" -> TrimRange)
+    val playlistTrimsJson: Flow<String>
+
+    suspend fun setPlaylistTrimsJson(json: String)
+
+    // Melodia VPS Cloud Sync
+    val vpsServerUrl: Flow<String>
+
+    suspend fun setVpsServerUrl(url: String)
+
+    val vpsAccessToken: Flow<String>
+
+    suspend fun setVpsAccessToken(token: String)
+
+    val vpsRefreshToken: Flow<String>
+
+    suspend fun setVpsRefreshToken(token: String)
+
+    val vpsUserEmail: Flow<String>
+
+    suspend fun setVpsUserEmail(email: String)
+
+    val vpsLastSyncSeqId: Flow<Long>
+
+    suspend fun setVpsLastSyncSeqId(seqId: Long)
+
+    val vpsLastSyncAt: Flow<Long>
+
+    suspend fun setVpsLastSyncAt(time: Long)
+
     enum class ProxyType {
         PROXY_TYPE_HTTP,
         PROXY_TYPE_SOCKS,

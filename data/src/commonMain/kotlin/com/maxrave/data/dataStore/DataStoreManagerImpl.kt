@@ -2076,6 +2076,97 @@ internal class DataStoreManagerImpl(
         }
     }
 
+    override val playlistTrimsJson: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[PLAYLIST_TRIMS_JSON] ?: ""
+        }
+
+    override suspend fun setPlaylistTrimsJson(json: String) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[PLAYLIST_TRIMS_JSON] = json
+            }
+        }
+    }
+
+    override val vpsServerUrl: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[VPS_SERVER_URL] ?: ""
+        }
+
+    override suspend fun setVpsServerUrl(url: String) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[VPS_SERVER_URL] = url
+            }
+        }
+    }
+
+    override val vpsAccessToken: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[VPS_ACCESS_TOKEN] ?: ""
+        }
+
+    override suspend fun setVpsAccessToken(token: String) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[VPS_ACCESS_TOKEN] = token
+            }
+        }
+    }
+
+    override val vpsRefreshToken: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[VPS_REFRESH_TOKEN] ?: ""
+        }
+
+    override suspend fun setVpsRefreshToken(token: String) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[VPS_REFRESH_TOKEN] = token
+            }
+        }
+    }
+
+    override val vpsUserEmail: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[VPS_USER_EMAIL] ?: ""
+        }
+
+    override suspend fun setVpsUserEmail(email: String) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[VPS_USER_EMAIL] = email
+            }
+        }
+    }
+
+    override val vpsLastSyncSeqId: Flow<Long> =
+        settingsDataStore.data.map { preferences ->
+            preferences[VPS_LAST_SYNC_SEQ_ID] ?: 0L
+        }
+
+    override suspend fun setVpsLastSyncSeqId(seqId: Long) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[VPS_LAST_SYNC_SEQ_ID] = seqId
+            }
+        }
+    }
+
+    override val vpsLastSyncAt: Flow<Long> =
+        settingsDataStore.data.map { preferences ->
+            preferences[VPS_LAST_SYNC_AT] ?: 0L
+        }
+
+    override suspend fun setVpsLastSyncAt(time: Long) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[VPS_LAST_SYNC_AT] = time
+            }
+        }
+    }
+
     companion object Settings {
         val APP_VERSION = stringPreferencesKey("app_version")
         val COOKIE = stringPreferencesKey("cookie")
@@ -2241,6 +2332,15 @@ internal class DataStoreManagerImpl(
         val AUTO_BACKUP_FREQUENCY = stringPreferencesKey("auto_backup_frequency")
         val AUTO_BACKUP_MAX_FILES = intPreferencesKey("auto_backup_max_files")
         val AUTO_BACKUP_LAST_TIME = longPreferencesKey("auto_backup_last_time")
+
+        // Playlist song trims & Melodia VPS Cloud Sync
+        val PLAYLIST_TRIMS_JSON = stringPreferencesKey("playlist_trims_json")
+        val VPS_SERVER_URL = stringPreferencesKey("vps_server_url")
+        val VPS_ACCESS_TOKEN = stringPreferencesKey("vps_access_token")
+        val VPS_REFRESH_TOKEN = stringPreferencesKey("vps_refresh_token")
+        val VPS_USER_EMAIL = stringPreferencesKey("vps_user_email")
+        val VPS_LAST_SYNC_SEQ_ID = longPreferencesKey("vps_last_sync_seq_id")
+        val VPS_LAST_SYNC_AT = longPreferencesKey("vps_last_sync_at")
     }
 }
 

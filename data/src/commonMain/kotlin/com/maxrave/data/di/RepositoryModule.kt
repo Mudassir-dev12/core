@@ -27,6 +27,7 @@ import com.maxrave.data.repository.StreamRepositoryImpl
 import com.maxrave.data.repository.TasteRepositoryImpl
 import com.maxrave.data.repository.UpdateRepositoryImpl
 import com.maxrave.data.repository.UsageStatisticsRepositoryImpl
+import com.maxrave.data.vpssync.VpsSyncRepositoryImpl
 import com.maxrave.data.dataStore.createLocalDataStore
 import com.maxrave.domain.repository.AccountRepository
 import com.maxrave.domain.repository.AlbumRepository
@@ -162,5 +163,9 @@ val repositoryModule =
 
         single<RecognitionHistoryRepository> {
             RecognitionHistoryRepositoryImpl(get())
+        }
+
+        single<com.maxrave.domain.repository.VpsSyncRepository> {
+            VpsSyncRepositoryImpl(get(), get(), get(), get(), get())
         }
     }
