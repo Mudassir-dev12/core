@@ -98,6 +98,8 @@ kotlin {
                 // Add KMP dependencies here
                 // Kotlinx serialization
                 implementation(libs.kotlinx.serialization.json)
+                implementation(libs.ktor.client.content.negotiation)
+                implementation(libs.ktor.serialization.kotlinx.json)
 
                 // DataStore
                 implementation(libs.datastore.preferences)

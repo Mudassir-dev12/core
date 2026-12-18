@@ -4,7 +4,7 @@ import com.maxrave.data.db.SyncDao
 import com.maxrave.data.db.datasource.LocalDataSource
 import com.maxrave.data.librarysync.EventWire
 import com.maxrave.data.librarysync.ON
-import com.maxrave.data.librarysync.SyncApplyingKey
+import com.maxrave.data.librarysync.SyncApplying
 import com.maxrave.data.librarysync.SyncChangeRecorder
 import com.maxrave.data.librarysync.SyncKind
 import com.maxrave.data.librarysync.SyncOp
@@ -16,7 +16,7 @@ import com.maxrave.data.librarysync.storedMillisToDateTime
 import com.maxrave.data.librarysync.toEntity
 import com.maxrave.data.librarysync.toRef
 import com.maxrave.data.librarysync.toStoredMillis
-import com.maxrave.data.librarysync.toWallLocalDateTime
+import com.maxrave.data.librarysync.millisToWall
 import com.maxrave.data.loginsync.LoginSyncStore
 import com.maxrave.data.loginsync.services
 import com.maxrave.domain.data.entities.LocalPlaylistEntity
@@ -256,6 +256,13 @@ internal class VpsSyncRepositoryImpl(
             }
         }
 
+    override suspend fun forceResyncAll(
+        trimsByPlaylistId: Map<Long, List<PlaylistTrimWire>>,
+    ): Result<VpsSyncResult> {
+        dataStore.setVpsLastSyncSeqId(0L)
+        return syncNow(trimsByPlaylistId)
+    }
+
     override suspend fun syncNow(
         trimsByPlaylistId: Map<Long, List<PlaylistTrimWire>>,
     ): Result<VpsSyncResult> =
@@ -465,7 +472,7 @@ internal class VpsSyncRepositoryImpl(
         pullResp: VpsLibrarySyncPullResponse,
         ownDeviceId: String,
     ): Map<Long, List<PlaylistTrimWire>> =
-        withContext(SyncApplyingKey) {
+        withContext(SyncApplying) {
             pullResp.songRefs.forEach { syncDao.insertSongIfMissing(it.toEntity()) }
             pullResp.artistRefs.forEach { syncDao.insertArtistIfMissing(it.toEntity()) }
             pullResp.albumRefs.forEach { syncDao.insertAlbumIfMissing(it.toEntity()) }
@@ -520,7 +527,7 @@ internal class VpsSyncRepositoryImpl(
     private suspend fun applyPulledChanges(changes: List<VpsSyncChangeDto>) {
         for (ch in changes) {
             val on = ch.op == SyncOp.UPSERT || ch.op == SyncOp.ADD || (ch.op == SyncOp.SET && ch.value == ON)
-            val at = ch.atMs.takeIf { it > 0L }?.toWallLocalDateTime()
+            val at = ch.atMs.takeIf { it > 0L }?.millisToWall()
             when (ch.kind) {
                 SyncKind.SONG_LIKE -> syncDao.setSongLiked(ch.key, on, at)
                 SyncKind.ARTIST_FOLLOW -> syncDao.setArtistFollowed(ch.key, on, at)

@@ -7,7 +7,9 @@ data class AppIdentity(
     val platform: String,
     /** Debug builds and Gradle runs. They read the test remote config and keep their cached copy of it apart. */
     val isDevBuild: Boolean = false,
+    /** Lightweight edition optimized for low-RAM and low-storage devices. */
+    val isLiteBuild: Boolean = false,
 ) {
     val userAgent: String
-        get() = "SimpMusic/$versionName ($applicationId; $platform)"
+        get() = "Melodia/$versionName ($applicationId; $platform)"
 }

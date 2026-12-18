@@ -73,4 +73,8 @@ interface VpsSyncRepository {
     suspend fun syncNow(
         trimsByPlaylistId: Map<Long, List<PlaylistTrimWire>>,
     ): Result<VpsSyncResult>
+
+    suspend fun forceResyncAll(
+        trimsByPlaylistId: Map<Long, List<PlaylistTrimWire>>,
+    ): Result<VpsSyncResult>
 }
